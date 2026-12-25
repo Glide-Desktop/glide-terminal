@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use glide_app::integration::{TERMINAL_BUS, TERMINAL_PATH};
+use glide_bus::Connection;
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use zbus::blocking::Connection;
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +107,7 @@ struct Service {
 
 static SERVICE: OnceLock<Service> = OnceLock::new();
 
-fn serve(builder: zbus::blocking::connection::Builder<'_>) -> Option<(Connection, UnboundedReceiver<Request>)> {
+fn serve(builder: glide_bus::connection::Builder<'_>) -> Option<(Connection, UnboundedReceiver<Request>)> {
     let (sender, receiver) = unbounded();
     let tabs = glide_app::search_provider::Provider::new(Tabs { requests: sender.clone() });
     let menu = quicklist(sender.clone());
@@ -120,9 +120,9 @@ fn serve(builder: zbus::blocking::connection::Builder<'_>) -> Option<(Connection
         .ok()?
         .build()
         .ok()?;
-    match connection.request_name_with_flags(TERMINAL_BUS, RequestNameFlags::DoNotQueue.into()) {
+    match connection.request_name_with_flags(TERMINAL_BUS, RequestNameFlags::DO_NOT_QUEUE) {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
-            let _ = connection.request_name_with_flags(SEARCH_NAME, RequestNameFlags::DoNotQueue.into());
+            let _ = connection.request_name_with_flags(SEARCH_NAME, RequestNameFlags::DO_NOT_QUEUE);
             glide_app::quicklist::keep_announced(&connection, "glide-terminal");
             Some((connection, receiver))
         }
@@ -131,7 +131,7 @@ fn serve(builder: zbus::blocking::connection::Builder<'_>) -> Option<(Connection
 }
 
 pub fn claim() -> bool {
-    let Some((connection, receiver)) = zbus::blocking::connection::Builder::session().ok().and_then(serve) else {
+    let Some((connection, receiver)) = glide_bus::connection::Builder::session().ok().and_then(serve) else {
         return false;
     };
     SERVICE.set(Service { _connection: connection, requests: Mutex::new(Some(receiver)) }).is_ok()
@@ -172,7 +172,7 @@ mod tests {
         if let Some(out) = daemon.stdout.take() {
             let _ = std::io::BufReader::new(out).read_line(&mut address);
         }
-        let builder = || zbus::blocking::connection::Builder::address(address.trim()).expect("address");
+        let builder = || glide_bus::connection::Builder::address(address.trim()).expect("address");
         let (_first, mut requests) = serve(builder()).expect("the first terminal owns the name");
         assert!(serve(builder()).is_none(), "a second terminal must not steal the name");
 

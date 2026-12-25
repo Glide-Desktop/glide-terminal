@@ -6,11 +6,13 @@ use std::{
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
+        mpsc::RecvTimeoutError,
     },
     time::{Duration, Instant, SystemTime},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+const QUIET: Duration = Duration::from_millis(100);
 const MARKER: &[u8] = b"\0__GLIDE_LOGIN_ENV__\0";
 const READ_PROFILE: &str = r"printf '\0__GLIDE_LOGIN_ENV__\0'; env -0";
 const LOGIN_CAPABLE: &[&str] = &["bash", "zsh", "ksh", "mksh", "dash", "sh", "yash", "fish"];
@@ -135,27 +137,37 @@ fn capture(shell: &Path, home: Option<&Path>) -> Option<HashMap<String, String>>
     }
     let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::Builder::new()
+    let (sender, chunks) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
         .name("glide-terminal-login-env".into())
         .spawn(move || {
-            let mut output = Vec::new();
-            let _ = stdout.read_to_end(&mut output);
-            output
+            let mut chunk = [0; 4096];
+            while let Ok(read @ 1..) = stdout.read(&mut chunk) {
+                if sender.send(chunk[..read].to_vec()).is_err() {
+                    return;
+                }
+            }
         })
         .ok()?;
+    let mut output = Vec::new();
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+        // Asked before the read: once the shell is gone, a quiet pipe has nothing more to give.
+        let exited = matches!(child.try_wait(), Ok(Some(_)));
+        match chunks.recv_timeout(QUIET) {
+            Ok(chunk) => output.extend_from_slice(&chunk),
+            // A job the profile left in the background may hold the pipe open for hours.
+            Err(_) if exited => break,
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(10)),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
         }
     }
-    parse(&reader.join().ok()?)
+    parse(&output)
 }
 
 #[must_use]
@@ -234,6 +246,20 @@ mod tests {
             return;
         };
         assert!(env.contains_key("PATH"), "a login shell always has a PATH");
+    }
+
+    #[test]
+    fn a_job_left_in_the_background_by_the_profile_does_not_hold_the_terminal_up() {
+        let home = std::env::temp_dir().join(format!("glide-terminal-login-job-{}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("scratch dir");
+        let shell = home.join("shell");
+        std::fs::write(&shell, "#!/bin/sh\nsleep 20 &\nexec /bin/sh -c \"$3\"\n").expect("write shell");
+        std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+        let started = Instant::now();
+        let env = capture(&shell, None).expect("the environment was printed");
+        assert!(env.contains_key("PATH"));
+        assert!(started.elapsed() < TIMEOUT, "took {:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use alacritty_terminal::index::{Column, Point};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Term;
 use iced::futures::channel::oneshot;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -98,31 +98,31 @@ fn snapshot<T>(term: &Arc<FairMutex<Term<T>>>, revision: &AtomicU64) -> std::io:
 const CHOOSER_WAIT: std::time::Duration = std::time::Duration::from_mins(30);
 
 fn choose(title: &str, name: &str, folder: Option<&Path>) -> zbus::Result<Option<PathBuf>> {
-    let connection = zbus::blocking::Connection::session()?;
+    let connection = glide_bus::Connection::session()?;
     let sender =
         connection.unique_name().map(|name| name.trim_start_matches(':').replace('.', "_")).unwrap_or_default();
     let nanos = std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |elapsed| elapsed.subsec_nanos());
     let token = format!("glide_terminal_{}_{nanos}", std::process::id());
     let request = format!("{PORTAL_PATH}/request/{sender}/{token}");
-    let response = zbus::blocking::Proxy::new(
+    let response = glide_bus::Proxy::new(
         &connection,
         PORTAL,
-        zbus::zvariant::OwnedObjectPath::try_from(request)?,
+        zbus::OwnedObjectPath::try_from(request)?,
         "org.freedesktop.portal.Request",
     )?;
     let mut signals = response.receive_signal("Response")?;
-    let chooser = zbus::blocking::Proxy::new(&connection, PORTAL, PORTAL_PATH, "org.freedesktop.portal.FileChooser")?;
+    let chooser = glide_bus::Proxy::new(&connection, PORTAL, PORTAL_PATH, "org.freedesktop.portal.FileChooser")?;
     let folder = folder.map(|folder| {
         let mut bytes = folder.as_os_str().as_encoded_bytes().to_vec();
         bytes.push(0);
         bytes
     });
-    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-    options.insert("handle_token", Value::from(token.as_str()));
-    options.insert("current_name", Value::from(name));
-    options.insert("modal", Value::from(true));
+    let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+    options.insert("handle_token", Variant::from(token.as_str()));
+    options.insert("current_name", Variant::from(name));
+    options.insert("modal", Variant::from(true));
     if let Some(folder) = folder.as_deref() {
-        options.insert("current_folder", Value::from(folder));
+        options.insert("current_folder", Variant::from(folder));
     }
     let _: OwnedObjectPath = chooser.call("SaveFile", &("", title, options))?;
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -131,7 +131,7 @@ fn choose(title: &str, name: &str, folder: Option<&Path>) -> zbus::Result<Option
     });
     drop(waiting);
     let Ok(Some(message)) = receiver.recv_timeout(CHOOSER_WAIT) else { return Ok(None) };
-    let (code, results): (u32, HashMap<String, OwnedValue>) = message.body().deserialize()?;
+    let (code, results): (u32, HashMap<String, OwnedVariant>) = message.body().deserialize()?;
     if code != 0 {
         return Ok(None);
     }

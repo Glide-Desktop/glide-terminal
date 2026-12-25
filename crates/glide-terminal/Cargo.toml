@@ -30,6 +30,7 @@ iced = { version = "0.14.0", default-features = false, features = [
     "advanced",
 ] }
 alacritty_terminal = { version = "0.26", default-features = false }
+glide-bus.workspace = true
 glide-config.workspace = true
 glide-sdk.workspace = true
 rustix = { version = "1", default-features = false, features = ["std", "termios", "pipe"] }
