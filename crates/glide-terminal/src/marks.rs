@@ -84,6 +84,9 @@ pub fn prompt<T>(term: &mut Term<T>) -> Option<Prompt> {
 
 impl Prompt {
     pub fn settle<T>(&self, term: &mut Term<T>) -> bool {
+        if Instant::now() >= self.until {
+            return false;
+        }
         let shift = term.history_size().saturating_sub(self.history) as i32;
         let expected = Line((self.line.0 - shift).min(term.bottommost_line().0));
         let top = term.topmost_line().0;
@@ -95,7 +98,7 @@ impl Prompt {
         {
             set(term, line, Some(Mark::Line));
         }
-        Instant::now() < self.until
+        true
     }
 }
 

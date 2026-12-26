@@ -23,7 +23,7 @@ use crate::hints::Hint;
 use crate::profile::{Palette, color};
 use crate::session::{Cells, Pane, PaneId};
 
-use paint::BAR_ALPHA;
+use paint::{BAR_ALPHA, joined};
 use pointer::{Drag, Link};
 
 #[derive(Debug, Clone)]
@@ -52,6 +52,8 @@ impl Fonts {
         }
     }
 }
+
+const STYLES: [Flags; 4] = [Flags::empty(), Flags::BOLD, Flags::ITALIC, Flags::BOLD_ITALIC];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
@@ -137,7 +139,9 @@ impl<'a> Terminal<'a> {
 struct State {
     measured: Option<Fonts>,
     metrics: Option<Metrics>,
+    joined: [Vec<bool>; 4],
     drag: Drag,
+    scrolled: Option<Instant>,
     clicks: Option<(Instant, GridPoint, u8)>,
     modifiers: keyboard::Modifiers,
     held: Option<u8>,
@@ -167,6 +171,9 @@ impl Widget<Action, Theme, Renderer> for Terminal<'_> {
     fn layout(&mut self, tree: &mut Tree, _renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
         let state = tree.state.downcast_mut::<State>();
         let fonts = self.look.fonts;
+        if state.measured.map(|measured| measured.regular) != Some(fonts.regular) {
+            state.joined = STYLES.map(|flags| joined(fonts.styled(flags)));
+        }
         if state.metrics.is_none() || state.measured != Some(fonts) {
             state.metrics = Some(Metrics::measure(fonts.regular, fonts.size, fonts.line_height));
             state.measured = Some(fonts);
@@ -196,6 +203,12 @@ impl Widget<Action, Theme, Renderer> for Terminal<'_> {
         let local = cursor.position().map(|position| Point::ORIGIN + (position - bounds.position()));
         let over = cursor.is_over(bounds);
         let action = match event {
+            Event::Window(iced::window::Event::RedrawRequested(now)) => {
+                if let Some(next) = local.and_then(|local| self.scroll_selection(state, local, bounds, *now)) {
+                    shell.request_redraw_at(next);
+                }
+                None
+            }
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 state.modifiers = *modifiers;
                 let changed = match local {

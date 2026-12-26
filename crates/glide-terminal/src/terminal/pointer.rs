@@ -16,6 +16,8 @@ use crate::session::{Cells, Listener};
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const BAR_ZONE: f32 = 12.0;
+const SCROLL_STEP: Duration = Duration::from_millis(50);
+const MAX_SCROLL_LINES: i32 = 10;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Link {
@@ -170,11 +172,6 @@ impl Terminal<'_> {
         let mut term = self.pane.term.lock();
         let mode = *term.mode();
         if let Drag::Select { moved, .. } = &mut state.drag {
-            if local.y < 0.0 {
-                term.scroll_display(Scroll::Delta(1));
-            } else if local.y > bounds.height {
-                term.scroll_display(Scroll::Delta(-1));
-            }
             let hit = locate(local, &metrics, self.pane.cells, term.grid().display_offset());
             if let Some(selection) = term.selection.as_mut() {
                 selection.update(hit.point, hit.side);
@@ -197,6 +194,22 @@ impl Terminal<'_> {
         redraw |= hover != state.hover;
         state.hover = hover;
         redraw
+    }
+
+    pub(super) fn scroll_selection(
+        &self, state: &mut State, local: Point, bounds: Rectangle, now: Instant,
+    ) -> Option<Instant> {
+        let lines = scroll_lines(local.y, bounds.height, state.metrics?.cell.height);
+        if !matches!(state.drag, Drag::Select { .. }) || lines == 0 {
+            state.scrolled = None;
+            return None;
+        }
+        if state.scrolled.is_none_or(|at| now.saturating_duration_since(at) >= SCROLL_STEP) {
+            state.scrolled = Some(now);
+            self.pane.term.lock().scroll_display(Scroll::Delta(lines));
+            self.moved(state, local, bounds, false);
+        }
+        state.scrolled.map(|at| at + SCROLL_STEP)
     }
 
     pub(super) fn released(&self, state: &mut State, button: mouse::Button, local: Point) -> Option<Action> {
@@ -267,6 +280,13 @@ impl Terminal<'_> {
         }
     }
 }
+
+pub(super) fn scroll_lines(y: f32, height: f32, cell: f32) -> i32 {
+    let past = if y < 0.0 { -y } else { (height - y).min(0.0) };
+    let lines = (past.abs() / cell).ceil().min(MAX_SCROLL_LINES as f32) as i32;
+    if past < 0.0 { -lines } else { lines }
+}
+
 pub(super) fn releases_grab(state: &State, button: mouse::Button) -> bool {
     match state.held {
         Some(held) => [mouse::Button::Left, mouse::Button::Middle, mouse::Button::Right][usize::from(held)] == button,

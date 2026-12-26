@@ -35,7 +35,7 @@ use crate::marks;
 use crate::session::{self, Bus, Feed, Launch, PaneId};
 use crate::terminal::Flash;
 
-use appearance::{BLINK, family};
+use appearance::{BLINK, BLINK_REST, family};
 pub(crate) use arguments::local_uri_path;
 pub use arguments::{parse_args, uri_path};
 pub use closing::{Confirm, Scope};
@@ -156,12 +156,15 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             Subscription::run(session::feed).map(Message::Feed),
-            iced::time::every(POLL).map(|_| Message::Tick),
             Subscription::run(crate::service::requests).map(Message::Remote),
             Subscription::run(config::changes).map(Message::Prefs),
         ];
+        if self.awaiting.is_some() || self.notice.is_some() || self.find_outdated() {
+            subscriptions.push(iced::time::every(POLL).map(|_| Message::Tick));
+        }
         if self.reported_focus.is_some()
             && !motion::is_disabled()
+            && self.typed.elapsed() < BLINK_REST
             && self.focused().is_some_and(|pane| {
                 let term = pane.term.lock();
                 term.cursor_style().blinking && term.mode().contains(TermMode::SHOW_CURSOR)
@@ -181,6 +184,7 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.update_message(message);
         self.sync_focus();
+        self.sync_tabs();
         task
     }
 
@@ -192,7 +196,7 @@ impl App {
             }
             Message::Feed(Feed::Connected(bus)) => self.connected(bus),
             Message::Feed(Feed::Events(events)) => {
-                let tasks: Vec<_> = events.into_iter().map(|(id, event)| self.on_event(id, event)).collect();
+                let tasks: Vec<_> = events.into_iter().map(|(id, signal)| self.on_signal(id, signal)).collect();
                 self.settle_prompts();
                 Task::batch(tasks)
             }

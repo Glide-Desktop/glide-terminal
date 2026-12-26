@@ -13,6 +13,7 @@ use std::{
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const QUIET: Duration = Duration::from_millis(100);
+const RETRY: Duration = Duration::from_secs(30);
 const MARKER: &[u8] = b"\0__GLIDE_LOGIN_ENV__\0";
 const READ_PROFILE: &str = r"printf '\0__GLIDE_LOGIN_ENV__\0'; env -0";
 const LOGIN_CAPABLE: &[&str] = &["bash", "zsh", "ksh", "mksh", "dash", "sh", "yash", "fish"];
@@ -32,7 +33,33 @@ const SKIPPED: &[&str] = &[
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 type Stamp = Vec<(PathBuf, Option<SystemTime>)>;
-static CACHE: Mutex<Option<(Stamp, HashMap<String, String>)>> = Mutex::new(None);
+static CACHE: Mutex<Cache> = Mutex::new(Cache { captured: None, failed: None });
+
+struct Cache {
+    captured: Option<(Stamp, HashMap<String, String>)>,
+    failed: Option<(Stamp, Instant)>,
+}
+
+impl Cache {
+    fn get(
+        &mut self, stamp: Stamp, capture: impl FnOnce() -> Option<HashMap<String, String>>,
+    ) -> HashMap<String, String> {
+        if let Some((stamped, env)) = &self.captured
+            && *stamped == stamp
+        {
+            return env.clone();
+        }
+        if self.failed.as_ref().is_some_and(|(stamped, at)| *stamped == stamp && at.elapsed() < RETRY) {
+            return HashMap::new();
+        }
+        let Some(env) = capture() else {
+            self.failed = Some((stamp, Instant::now()));
+            return HashMap::new();
+        };
+        self.captured = Some((stamp, env.clone()));
+        env
+    }
+}
 
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
@@ -177,17 +204,11 @@ pub fn fresh() -> HashMap<String, String> {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let now = stamp(profile_files(home.as_deref()));
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((stamped, env)) = cache.as_ref()
-        && *stamped == now
-    {
-        return env.clone();
-    }
-    let shell = shell_for_profile(std::env::var("SHELL").ok().as_deref());
-    let current: HashMap<String, String> = std::env::vars().collect();
-    let env = capture(&shell, home.as_deref()).map(|login| overlay(&login, &current)).unwrap_or_default();
-    *cache = Some((now, env.clone()));
-    env
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(now, || {
+        let shell = shell_for_profile(std::env::var("SHELL").ok().as_deref());
+        let current: HashMap<String, String> = std::env::vars().collect();
+        capture(&shell, home.as_deref()).map(|login| overlay(&login, &current))
+    })
 }
 
 pub fn warm() {
@@ -238,6 +259,17 @@ mod tests {
         assert_eq!(shell_for_profile(Some("/usr/bin/fish")), PathBuf::from("/usr/bin/fish"));
         assert_eq!(shell_for_profile(Some("/usr/bin/nu")), PathBuf::from("/bin/sh"));
         assert_eq!(shell_for_profile(None), PathBuf::from("/bin/sh"));
+    }
+
+    #[test]
+    fn a_failed_capture_is_not_kept_and_is_tried_again_after_a_pause() {
+        let mut cache = Cache { captured: None, failed: None };
+        let login = || Some(HashMap::from([("PATH".to_string(), "/opt/bin".to_string())]));
+        assert!(cache.get(Vec::new(), || None).is_empty());
+        assert!(cache.get(Vec::new(), login).is_empty(), "the next tab does not wait for the profile again");
+        cache.failed = Instant::now().checked_sub(RETRY).map(|at| (Vec::new(), at));
+        assert_eq!(cache.get(Vec::new(), login).len(), 1);
+        assert_eq!(cache.get(Vec::new(), || None).len(), 1, "a success is kept while the files are unchanged");
     }
 
     #[test]

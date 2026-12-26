@@ -125,7 +125,6 @@ impl Terminal<'_> {
         let found_bg = self.found_background();
         let backdrop = palette.query(content.colors, 257);
         let mut cursor_span = None;
-        let cells: Vec<_> = content.display_iter.collect();
         let tint = |indexed: &Indexed<&Cell>| {
             let point = indexed.point;
             let (mut fg, mut bg) = palette.cell(content.colors, indexed.cell, self.look.bold_bright);
@@ -140,7 +139,8 @@ impl Terminal<'_> {
             }
             (fg, bg, bleeds)
         };
-        for indexed in &cells {
+        let cells: Vec<_> = content.display_iter.map(|indexed| (tint(&indexed), indexed)).collect();
+        for ((_, bg, bleeds), indexed) in &cells {
             let cell = indexed.cell;
             if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
@@ -150,12 +150,10 @@ impl Terminal<'_> {
                 indexed.point.column.0,
                 if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 },
             );
-            let (_, bg, bleeds) = tint(indexed);
-            painter.fill((bg != backdrop).then_some((at, color(bg, 1.0), bleeds)));
+            painter.fill((*bg != backdrop).then_some((at, color(*bg, 1.0), *bleeds)));
         }
         painter.fill(None);
-        for indexed in cells {
-            let Indexed { point, cell } = indexed;
+        for ((fg, ..), Indexed { point, cell }) in cells {
             let at = Span::new((point.line.0 + offset) as usize, point.column.0, 1);
             if at.column == 0
                 && let Some(mark) = marks::at(term, point.line)
@@ -171,12 +169,11 @@ impl Terminal<'_> {
             if cursor_visible && !block && point == cursor.point {
                 cursor_span = Some((at, cursor.shape));
             }
-            let (fg, ..) = tint(&indexed);
             if cell.flags.contains(Flags::HIDDEN) {
                 painter.flush();
                 continue;
             }
-            self.paint_glyph(painter, cell, at, fg);
+            self.paint_glyph(painter, state, cell, at, fg);
             let hovered = state.hover.as_ref().is_some_and(|link| link.covers(point, cell));
             if cell.flags.intersects(Flags::ALL_UNDERLINES) || hovered {
                 let underline = cell.underline_color().map_or(fg, |tint| palette.resolve(content.colors, tint));
@@ -192,13 +189,14 @@ impl Terminal<'_> {
         cursor_span
     }
 
-    fn paint_glyph(&self, painter: &mut Painter<'_>, cell: &Cell, at: Span, fg: Rgb) {
+    fn paint_glyph(&self, painter: &mut Painter<'_>, state: &State, cell: &Cell, at: Span, fg: Rgb) {
         let (ink, font) = (color(fg, 1.0), self.look.fonts.styled(cell.flags));
         let zerowidth = cell.zerowidth().filter(|marks| !marks.is_empty());
         if painter.symbol(at, cell.c, ink) {
             return;
         }
-        if cell.c.is_ascii() && !cell.c.is_ascii_control() && zerowidth.is_none() && at.width == 1 {
+        let plain = cell.c.is_ascii() && !cell.c.is_ascii_control() || joins(&state.joined, cell);
+        if plain && zerowidth.is_none() && at.width == 1 {
             painter.glyph(at, cell.c, ink, font);
         } else if cell.c != ' ' {
             painter.flush();
@@ -229,6 +227,42 @@ impl Terminal<'_> {
         let end = GridPoint::new(Line(term.screen_lines() as i32 - 1 - offset), term.last_column());
         RegexIter::new(start, end, Direction::Right, term, regex).take(500).collect()
     }
+}
+
+const LETTERS: [std::ops::RangeInclusive<char>; 3] =
+    ['\u{a1}'..='\u{24f}', '\u{370}'..='\u{3ff}', '\u{400}'..='\u{52f}'];
+
+fn letters() -> impl Iterator<Item = char> {
+    LETTERS.into_iter().flatten().filter(|c| c.is_alphabetic())
+}
+
+pub(super) fn joined(font: Font) -> Vec<bool> {
+    use iced::advanced::graphics::text::{cosmic_text, font_system, to_attributes};
+    let text: String = std::iter::once('M').chain(letters()).collect();
+    let mut system = font_system().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut buffer = cosmic_text::Buffer::new(system.raw(), cosmic_text::Metrics::new(16.0, 16.0));
+    buffer.set_wrap(system.raw(), cosmic_text::Wrap::None);
+    buffer.set_text(system.raw(), &text, &to_attributes(font), cosmic_text::Shaping::Basic, None);
+    buffer.shape_until_scroll(system.raw(), false);
+    let mut joined = vec![false; index(*LETTERS[2].end()).map_or(0, |last| last + 1)];
+    for run in buffer.layout_runs() {
+        let Some(width) = run.glyphs.first().map(|glyph| glyph.w) else { continue };
+        for glyph in run.glyphs.iter().filter(|glyph| glyph.glyph_id != 0 && (glyph.w - width).abs() < 0.01) {
+            if let Some(at) = text[glyph.start..].chars().next().and_then(index) {
+                joined[at] = true;
+            }
+        }
+    }
+    joined
+}
+
+fn index(c: char) -> Option<usize> {
+    (c as usize).checked_sub(*LETTERS[0].start() as usize)
+}
+
+fn joins(joined: &[Vec<bool>; 4], cell: &Cell) -> bool {
+    let style = usize::from(cell.flags.contains(Flags::BOLD)) + 2 * usize::from(cell.flags.contains(Flags::ITALIC));
+    index(cell.c).and_then(|at| joined[style].get(at)).copied().unwrap_or(false)
 }
 
 const fn underline_style(flags: Flags) -> Underline {

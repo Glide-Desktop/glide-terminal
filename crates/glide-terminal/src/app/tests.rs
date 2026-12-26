@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use alacritty_terminal::event::Event as TermEvent;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point as GridPoint};
 use alacritty_terminal::term::search::RegexSearch;
@@ -119,7 +120,7 @@ fn press_with(key: Key, text: Option<&str>, modifiers: Modifiers) -> Message {
 
 #[test]
 fn typed_keys_reach_the_program_and_return_marks_the_prompt_line() {
-    let (sender, mut receiver) = iced::futures::channel::mpsc::unbounded();
+    let (sender, receiver) = std::sync::mpsc::channel();
     let (mut app, _) = App::with_launch(Launch { command: Some(("cat".into(), Vec::new())), directory: None });
     app.prefs = Preferences::default();
     let _ = app.update(Message::Feed(Feed::Connected(Bus(sender))));
@@ -132,7 +133,7 @@ fn typed_keys_reach_the_program_and_return_marks_the_prompt_line() {
         let term = app.focused().expect("a pane").term.lock();
         term.bounds_to_string(GridPoint::new(Line(0), Column(0)), GridPoint::new(Line(1), term.last_column()))
     };
-    let mut pump = |app: &mut App| {
+    let pump = |app: &mut App| {
         let mut events = Vec::new();
         while let Ok(event) = receiver.try_recv() {
             events.push(event);
@@ -153,7 +154,7 @@ fn typed_keys_reach_the_program_and_return_marks_the_prompt_line() {
 
 #[test]
 fn hint_mode_narrows_by_typed_labels_resets_on_a_miss_and_ends_on_a_pick() {
-    let (sender, mut receiver) = iced::futures::channel::mpsc::unbounded();
+    let (sender, receiver) = std::sync::mpsc::channel();
     let script = "printf 'https://a.example ~/one\\n'; exec cat";
     let launch = Launch { command: Some(("sh".into(), vec!["-c".into(), script.into()])), directory: None };
     let (mut app, _) = App::with_launch(launch);
@@ -184,7 +185,7 @@ fn hint_mode_narrows_by_typed_labels_resets_on_a_miss_and_ends_on_a_pick() {
 
 #[test]
 fn a_tab_the_strip_reorders_moves_with_its_panes_and_stays_selected() {
-    let (sender, _receiver) = iced::futures::channel::mpsc::unbounded();
+    let (sender, _receiver) = std::sync::mpsc::channel();
     let (mut app, _) = App::with_launch(Launch { command: Some(("cat".into(), Vec::new())), directory: None });
     let _ = app.update(Message::Feed(Feed::Connected(Bus(sender))));
     let _ = app.update(Message::Command(Command::NewTab));
@@ -204,7 +205,7 @@ fn a_tab_the_strip_reorders_moves_with_its_panes_and_stays_selected() {
 }
 
 fn review_app() -> App {
-    let (sender, _receiver) = iced::futures::channel::mpsc::unbounded();
+    let (sender, _receiver) = std::sync::mpsc::channel();
     let (mut app, _) = App::with_launch(Launch { command: Some(("cat".into(), Vec::new())), directory: None });
     app.prefs = Preferences { shell: Some("cat".into()), ..Preferences::default() };
     let _ = app.update(Message::Feed(Feed::Connected(Bus(sender))));
@@ -331,4 +332,66 @@ fn menu_arrows_select_actions_and_escape_starts_a_reversible_close() {
     assert!(!app.menu_open());
     let _ = app.update(Message::Command(Command::Options));
     assert!(app.menu_open());
+}
+
+#[test]
+fn a_hidden_tab_marks_its_output_once_and_is_heard_again_when_shown() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (mut app, _) = App::with_launch(Launch { command: Some(("cat".into(), Vec::new())), directory: None });
+    app.prefs = Preferences { shell: Some("cat".into()), ..Preferences::default() };
+    let _ = app.update(Message::Feed(Feed::Connected(Bus(sender))));
+    let hidden = app.focused().unwrap().id;
+    let _ = app.update(Message::Command(Command::NewTab));
+    let wakes = |app: &mut App| {
+        app.pane(hidden).unwrap().write(&b"x\n"[..]);
+        let until = Instant::now() + Duration::from_millis(400);
+        let mut wakes = 0;
+        while let Ok((id, signal)) = receiver.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            wakes += usize::from(matches!(signal, crate::session::Signal::Term(TermEvent::Wakeup)));
+            let _ = app.update(Message::Feed(Feed::Events(vec![(id, signal)])));
+        }
+        wakes
+    };
+    assert!(wakes(&mut app) <= 1);
+    assert!(app.tabs[0].activity);
+    assert_eq!(wakes(&mut app), 0, "the mark is already there");
+    let _ = app.update(Message::TabPressed(0));
+    assert!(wakes(&mut app) > 0);
+}
+
+#[test]
+fn a_tick_leaves_the_selection_alone_and_counts_again_after_output() {
+    let mut app = review_app();
+    let _ = app.update(Message::Command(Command::Find));
+    let pane = app.focused().unwrap();
+    let (term, revision) = (std::sync::Arc::clone(&pane.term), std::sync::Arc::clone(&pane.revision));
+    let mut processor: alacritty_terminal::vte::ansi::Processor = alacritty_terminal::vte::ansi::Processor::new();
+    processor.advance(&mut *term.lock(), b"foo\r\nbar\r\n");
+    revision.fetch_add(1, Ordering::Release);
+    term.lock().selection = Some(alacritty_terminal::selection::Selection::new(
+        alacritty_terminal::selection::SelectionType::Lines,
+        GridPoint::new(Line(1), Column(0)),
+        alacritty_terminal::index::Side::Left,
+    ));
+    let _ = app.update(Message::Tick);
+    assert!(term.lock().selection.is_some(), "an empty query has nothing to look for");
+    let _ = app.update(Message::FindInput("foo".into()));
+    assert!(app.find.as_ref().unwrap().counting);
+    let before = revision.fetch_add(1, Ordering::Release);
+    assert!(app.find_outdated());
+    let _ = app.update(Message::Tick);
+    let find = app.find.as_ref().unwrap();
+    assert!(find.counting && find.current.is_some());
+    assert_eq!(find.revision, before + 1);
+    assert!(!app.find_outdated());
+}
+
+#[test]
+fn the_cursor_stops_blinking_in_its_visible_phase_after_a_while_without_input() {
+    let mut app = review_app();
+    app.window.focused = true;
+    app.typed = Instant::now().checked_sub(super::appearance::BLINK * 21).unwrap();
+    assert!(app.blink_visible());
+    app.typed = Instant::now().checked_sub(super::appearance::BLINK).unwrap();
+    assert!(!app.blink_visible());
 }

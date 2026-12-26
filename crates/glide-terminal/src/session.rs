@@ -3,8 +3,10 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, Notify, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
@@ -13,53 +15,148 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::tty::{self, Options, Shell};
 use glide_sdk::widget::cells::Grid;
-use iced::futures::channel::mpsc::{self, UnboundedSender};
-use iced::futures::{SinkExt, Stream, StreamExt};
+use iced::futures::Stream;
+use iced::futures::channel::mpsc;
+
+const FRAME: Duration = Duration::from_millis(8);
+const SETTLE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PaneId(pub u64);
 
 #[derive(Debug, Clone)]
-pub struct Bus(pub(crate) UnboundedSender<(PaneId, Event)>);
+pub enum Signal {
+    Term(Event),
+    Status,
+}
+
+impl Signal {
+    const fn is_wakeup(&self) -> bool {
+        matches!(self, Self::Term(Event::Wakeup))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Bus(pub(crate) Sender<(PaneId, Signal)>);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Status {
+    process: String,
+    directory: Option<PathBuf>,
+    busy: bool,
+    context: Context,
+}
+
+struct Probe {
+    pane: PaneId,
+    bus: Bus,
+    woken: AtomicBool,
+    watching: AtomicBool,
+    master: File,
+    shell: i32,
+    shell_name: Option<String>,
+    status: Mutex<Status>,
+}
+
+impl Probe {
+    fn foreground(&self) -> Option<i32> {
+        rustix::termios::tcgetpgrp(&self.master).ok().map(|pid| pid.as_raw_nonzero().get())
+    }
+
+    fn refresh(&self) -> bool {
+        let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut next = status.clone();
+        let pid = self.foreground().unwrap_or(self.shell);
+        if let Ok(name) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+            next.process = name.trim().to_string();
+        }
+        if let Ok(directory) = std::fs::read_link(format!("/proc/{}/cwd", self.shell)) {
+            next.directory = Some(directory);
+        }
+        next.busy = running_program(pid, self.shell, self.shell_name.as_deref(), &next.process);
+        next.context = context(pid, &next.process);
+        let changed = *status != next;
+        *status = next;
+        changed
+    }
+
+    fn watch(self: &Arc<Self>) {
+        if self.watching.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let probe = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new().name("glide-terminal-status".into()).spawn(move || {
+            std::thread::sleep(SETTLE);
+            let Some(probe) = probe.upgrade() else { return };
+            probe.watching.store(false, Ordering::Release);
+            if probe.refresh() {
+                let _ = probe.bus.0.send((probe.pane, Signal::Status));
+            }
+        });
+        if spawned.is_err() {
+            self.watching.store(false, Ordering::Release);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Listener {
-    pane: PaneId,
-    bus: Bus,
+    probe: Arc<Probe>,
     revision: Arc<AtomicU64>,
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
-        if matches!(event, Event::Wakeup) {
-            self.revision.fetch_add(1, Ordering::Release);
+        match event {
+            Event::Wakeup => {
+                self.revision.fetch_add(1, Ordering::Release);
+                self.probe.watch();
+                if self.probe.woken.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+            }
+            Event::MouseCursorDirty | Event::CursorBlinkingChange => return,
+            _ => {}
         }
-        let _ = self.bus.0.unbounded_send((self.pane, event));
+        let _ = self.probe.bus.0.send((self.probe.pane, Signal::Term(event)));
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum Feed {
     Connected(Bus),
-    Events(Vec<(PaneId, Event)>),
+    Events(Vec<(PaneId, Signal)>),
 }
 
 pub fn feed() -> impl Stream<Item = Feed> {
-    iced::stream::channel(16, async |mut output| {
-        let (sender, mut receiver) = mpsc::unbounded();
-        if output.send(Feed::Connected(Bus(sender))).await.is_err() {
+    let (output, feed) = mpsc::unbounded();
+    let _ = std::thread::Builder::new().name("glide-terminal-feed".into()).spawn(move || {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        if output.unbounded_send(Feed::Connected(Bus(sender))).is_ok() {
+            pace(&receiver, |batch| output.unbounded_send(Feed::Events(batch)).is_ok());
+        }
+    });
+    feed
+}
+
+fn pace(receiver: &Receiver<(PaneId, Signal)>, mut send: impl FnMut(Vec<(PaneId, Signal)>) -> bool) {
+    let mut due = Instant::now();
+    while let Ok(first) = receiver.recv() {
+        let mut batch = vec![first];
+        while batch.last().is_some_and(|(_, signal)| signal.is_wakeup())
+            && let Ok(next) = receiver.recv_timeout(due.saturating_duration_since(Instant::now()))
+        {
+            batch.push(next);
+        }
+        batch.extend(receiver.try_iter());
+        let drawn = batch.iter().any(|(_, signal)| signal.is_wakeup());
+        if !send(batch) {
             return;
         }
-        while let Some(first) = receiver.next().await {
-            let mut batch = vec![first];
-            while let Ok(next) = receiver.try_recv() {
-                batch.push(next);
-            }
-            if output.send(Feed::Events(batch)).await.is_err() {
-                return;
-            }
+        if drawn {
+            due = Instant::now() + FRAME;
         }
-    })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -195,9 +292,7 @@ pub struct Pane {
     pub id: PaneId,
     pub term: Arc<FairMutex<Term<Listener>>>,
     notifier: Notifier,
-    master: File,
-    shell: i32,
-    shell_name: Option<String>,
+    probe: Arc<Probe>,
     pub revision: Arc<AtomicU64>,
     pub cells: Cells,
     pub cell_size: iced::Size,
@@ -242,10 +337,18 @@ impl Pane {
         };
         let cell_size = iced::Size::new(8.0, 16.0);
         let pty = tty::new(&options, window_size(DEFAULT_CELLS, cell_size), id.0)?;
-        let master = pty.file().try_clone()?;
-        let shell = i32::try_from(pty.child().id()).unwrap_or(-1);
+        let probe = Arc::new(Probe {
+            pane: id,
+            bus: bus.clone(),
+            woken: AtomicBool::new(false),
+            watching: AtomicBool::new(false),
+            master: pty.file().try_clone()?,
+            shell: i32::try_from(pty.child().id()).unwrap_or(-1),
+            shell_name: shell_name(launch),
+            status: Mutex::new(Status { directory: launch.directory.clone(), ..Status::default() }),
+        });
         let revision = Arc::new(AtomicU64::new(0));
-        let listener = Listener { pane: id, bus: bus.clone(), revision: Arc::clone(&revision) };
+        let listener = Listener { probe: Arc::clone(&probe), revision: Arc::clone(&revision) };
         let term = Arc::new(FairMutex::new(Term::new(config, &DEFAULT_CELLS, listener.clone())));
         let event_loop = EventLoop::new(Arc::clone(&term), listener, pty, true, false)?;
         let notifier = Notifier(event_loop.channel());
@@ -254,15 +357,13 @@ impl Pane {
             id,
             term,
             notifier,
-            master,
-            shell,
-            shell_name: shell_name(launch),
+            probe,
             revision,
             cells: DEFAULT_CELLS,
             cell_size,
             title: None,
             process: String::new(),
-            directory: launch.directory.clone(),
+            directory: None,
             busy: false,
             context: Context::Local,
             exit: None,
@@ -295,25 +396,23 @@ impl Pane {
         window_size(self.cells, self.cell_size)
     }
 
-    fn foreground(&self) -> Option<i32> {
-        rustix::termios::tcgetpgrp(&self.master).ok().map(|pid| pid.as_raw_nonzero().get())
+    pub(crate) fn listen(&self) {
+        self.probe.woken.store(false, Ordering::Release);
     }
 
     pub fn refresh(&mut self) {
+        self.probe.refresh();
+        self.adopt_status();
+    }
+
+    pub(crate) fn adopt_status(&mut self) {
         if self.exit.is_some() {
             self.busy = false;
             self.context = Context::Local;
             return;
         }
-        let pid = self.foreground().unwrap_or(self.shell);
-        if let Ok(name) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-            self.process = name.trim().to_string();
-        }
-        if let Ok(directory) = std::fs::read_link(format!("/proc/{}/cwd", self.shell)) {
-            self.directory = Some(directory);
-        }
-        self.busy = running_program(pid, self.shell, self.shell_name.as_deref(), &self.process);
-        self.context = context(pid, &self.process);
+        let status = self.probe.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        Status { process: self.process, directory: self.directory, busy: self.busy, context: self.context } = status;
     }
 }
 
@@ -387,7 +486,6 @@ impl Drop for Pane {
 mod tests {
     use super::*;
     use alacritty_terminal::index::{Column, Line, Point};
-    use std::time::{Duration, Instant};
 
     #[test]
     fn explicit_programs_and_exec_replacements_are_busy_but_an_idle_shell_is_not() {
@@ -481,7 +579,7 @@ mod tests {
 
     #[test]
     fn a_command_runs_in_its_directory_and_its_output_reaches_the_grid() {
-        let (sender, mut receiver) = mpsc::unbounded();
+        let (sender, receiver) = std::sync::mpsc::channel();
         let launch = Launch {
             command: Some(("sh".into(), vec!["-c".into(), "printf 'glide\\n'; pwd".into()])),
             directory: Some(PathBuf::from("/tmp")),
@@ -491,7 +589,7 @@ mod tests {
         let mut exit = None;
         while exit.is_none() && Instant::now() < deadline {
             match receiver.try_recv() {
-                Ok((id, Event::ChildExit(status))) => exit = Some((id, status)),
+                Ok((id, Signal::Term(Event::ChildExit(status)))) => exit = Some((id, status)),
                 Ok(_) => {}
                 Err(_) => std::thread::sleep(Duration::from_millis(10)),
             }
@@ -501,5 +599,50 @@ mod tests {
         assert!(status.success());
         let text = pane.term.lock().bounds_to_string(Point::new(Line(0), Column(0)), Point::new(Line(1), Column(79)));
         assert!(text.starts_with("glide\n/tmp"), "{text:?}");
+    }
+
+    #[test]
+    fn a_pane_nobody_draws_wakes_the_window_once_but_still_follows_its_shell() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let script = "sleep 0.3; cd /tmp; for i in 1 2 3; do echo $i; sleep 0.1; done; sleep 9";
+        let launch = Launch {
+            command: Some(("sh".into(), vec!["-c".into(), script.into()])),
+            directory: Some(PathBuf::from("/")),
+        };
+        let mut pane = Pane::spawn(PaneId(7), &Bus(sender), &launch, Config::default()).expect("sh starts");
+        let wakeups = |wait: Duration| {
+            let until = Instant::now() + wait;
+            std::iter::from_fn(|| receiver.recv_timeout(until.saturating_duration_since(Instant::now())).ok())
+                .filter(|(_, signal)| signal.is_wakeup())
+                .count()
+        };
+        assert_eq!(wakeups(Duration::from_millis(1500)), 1);
+        pane.adopt_status();
+        assert_eq!(pane.directory.as_deref(), Some(std::path::Path::new("/tmp")));
+        pane.listen();
+        pane.write(&b"again"[..]);
+        assert_eq!(wakeups(Duration::from_millis(500)), 1, "a pane that was drawn wakes the window again");
+    }
+
+    #[test]
+    fn wakeups_share_one_batch_and_any_other_event_ends_the_wait() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let wakeup = |id| (PaneId(id), Signal::Term(Event::Wakeup));
+        sender.send(wakeup(1)).unwrap();
+        sender.send(wakeup(2)).unwrap();
+        let mut sender = Some(sender);
+        let mut sizes = Vec::new();
+        let started = Instant::now();
+        pace(&receiver, |batch| {
+            sizes.push(batch.len());
+            if let Some(sender) = sender.take() {
+                sender.send(wakeup(1)).unwrap();
+                sender.send((PaneId(1), Signal::Term(Event::Bell))).unwrap();
+                sender.send(wakeup(2)).unwrap();
+            }
+            true
+        });
+        assert_eq!(sizes, [2, 3]);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

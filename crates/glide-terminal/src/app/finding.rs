@@ -10,7 +10,7 @@ use iced::widget::operation;
 
 use super::{App, Command, FIND_ID, Message, Tab};
 use crate::find;
-use crate::session::{self, PaneId};
+use crate::session::{self, Pane, PaneId};
 
 static SEARCH_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -33,6 +33,25 @@ pub struct Find {
 impl Drop for Find {
     fn drop(&mut self) {
         self.latest.store(0, Ordering::Release);
+    }
+}
+
+impl Find {
+    fn count(&mut self, pane: &Pane, target: find::Target) -> Task<Message> {
+        let Some(regex) = self.regex.clone() else { return Task::none() };
+        self.generation = SEARCH_ID.fetch_add(1, Ordering::Relaxed);
+        self.latest.store(self.generation, Ordering::Relaxed);
+        self.counting = true;
+        let job = find::Job {
+            generation: self.generation,
+            latest: Arc::clone(&self.latest),
+            term: Arc::clone(&pane.term),
+            regex,
+            target,
+            revision: Arc::clone(&pane.revision),
+            expected_revision: self.revision,
+        };
+        Task::perform(find::spawn(job), |outcome| Message::Found(outcome.ok()))
     }
 }
 
@@ -131,19 +150,33 @@ impl App {
             None => find::Target::Seek(origin, direction),
         };
         drop(term);
-        find.generation = SEARCH_ID.fetch_add(1, Ordering::Relaxed);
-        find.latest.store(find.generation, std::sync::atomic::Ordering::Relaxed);
-        find.counting = true;
-        let job = find::Job {
-            generation: find.generation,
-            latest: Arc::clone(&find.latest),
-            term: Arc::clone(&pane.term),
-            regex: regex.clone(),
-            target,
-            revision: Arc::clone(&pane.revision),
-            expected_revision: revision,
-        };
-        Task::perform(find::spawn(job), |outcome| Message::Found(outcome.ok()))
+        find.count(pane, target)
+    }
+
+    pub(super) fn find_outdated(&self) -> bool {
+        self.find.as_ref().is_some_and(|find| {
+            find.regex.is_some()
+                && (find.counting || find.current.is_none())
+                && self.focused().is_some_and(|pane| {
+                    find.pane == Some(pane.id) && find.revision != pane.revision.load(Ordering::Acquire)
+                })
+        })
+    }
+
+    pub(super) fn retry_find(&mut self) -> Task<Message> {
+        if !self.find_outdated() {
+            return Task::none();
+        }
+        let Some(pane) = self.tabs.get(self.active).and_then(Tab::focused) else { return Task::none() };
+        let Some(find) = &mut self.find else { return Task::none() };
+        let Some(current) = find.current.clone() else { return self.find_step(Direction::Left) };
+        find.revision = pane.revision.load(Ordering::Acquire);
+        let term = pane.term.lock();
+        let shown = term.selection.as_ref().and_then(|selection| selection.to_range(&term));
+        drop(term);
+        let current = shown.map_or(current, |range| range.start..=range.end);
+        find.current = Some(current.clone());
+        find.count(pane, find::Target::Current(current))
     }
 
     fn found(&mut self, outcome: find::Outcome) {

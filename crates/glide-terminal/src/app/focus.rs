@@ -25,9 +25,19 @@ impl App {
     pub fn follow_window(&mut self, window: Window) {
         if window.focused != self.window.focused {
             self.typed = Instant::now();
+            if window.focused {
+                self.refresh_panes();
+            }
         }
         self.window = window;
         self.sync_focus();
+    }
+
+    fn refresh_panes(&mut self) {
+        for tab in &mut self.tabs {
+            tab.panes.iter_mut().for_each(|(_, pane)| pane.refresh());
+        }
+        self.sync_tabs();
     }
 
     pub(super) fn sync_focus(&mut self) {

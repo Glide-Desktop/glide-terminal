@@ -1,4 +1,3 @@
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
@@ -11,7 +10,7 @@ use iced::{Task, clipboard};
 
 use super::{App, Command, Menu, MenuKind, Scope};
 use crate::config::Preferences;
-use crate::session::{Bus, Feed, PaneId};
+use crate::session::{Bus, Feed, PaneId, Signal};
 use crate::terminal::{Action, Flash};
 use crate::{dnd, export, find, sound};
 
@@ -69,14 +68,6 @@ impl App {
     }
 
     fn on_tick(&mut self) -> Task<Message> {
-        for tab in &mut self.tabs {
-            for (_, pane) in tab.panes.iter_mut() {
-                pane.refresh();
-            }
-            tab.describe(self.lang);
-        }
-        self.settle_prompts();
-        self.publish_tabs();
         if self.awaiting.is_some_and(|since| since.elapsed() >= SERVICE_WAIT) && self.bus.is_some() {
             self.awaiting = None;
             if self.tabs.is_empty() {
@@ -85,13 +76,7 @@ impl App {
             }
         }
         self.notice.take_if(|(_, at)| at.elapsed() >= NOTICE);
-        if self.find.as_ref().is_some_and(|find| {
-            find.current.is_none()
-                && self.focused().is_some_and(|pane| find.revision != pane.revision.load(Ordering::Acquire))
-        }) {
-            return self.rebuild_find();
-        }
-        Task::none()
+        self.retry_find()
     }
 
     pub(super) fn on_window(&mut self, message: &Message) -> Task<Message> {
@@ -141,7 +126,19 @@ impl App {
         }
     }
 
-    pub(super) fn on_event(&mut self, id: PaneId, event: TermEvent) -> Task<Message> {
+    pub(super) fn on_signal(&mut self, id: PaneId, signal: Signal) -> Task<Message> {
+        match signal {
+            Signal::Term(event) => self.on_event(id, event),
+            Signal::Status => {
+                if let Some(pane) = self.pane_mut(id) {
+                    pane.adopt_status();
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn on_event(&mut self, id: PaneId, event: TermEvent) -> Task<Message> {
         let active = self.active;
         let Some((index, _)) = self.locate(id) else { return Task::none() };
         let profile = self.tabs[index].profile;
@@ -151,6 +148,9 @@ impl App {
             TermEvent::Wakeup => {
                 if index != active {
                     self.tabs[index].activity = true;
+                }
+                if index == active || self.prompts.contains_key(&id) {
+                    self.tabs[index].listen(id);
                 }
                 self.rescan_hints(id);
             }

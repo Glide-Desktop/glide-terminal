@@ -36,6 +36,12 @@ impl Tab {
             .unwrap_or(&Context::Local)
     }
 
+    pub(super) fn listen(&self, id: PaneId) {
+        if let Some((_, pane)) = self.panes.iter().find(|(_, pane)| pane.id == id) {
+            pane.listen();
+        }
+    }
+
     pub(super) fn describe(&mut self, lang: Lang) {
         let process = self.focused().map(|pane| pane.process.clone()).unwrap_or_default();
         self.hint = match self.context() {
@@ -51,6 +57,16 @@ impl Tab {
 }
 
 impl App {
+    pub(super) fn sync_tabs(&mut self) {
+        for tab in &mut self.tabs {
+            tab.describe(self.lang);
+        }
+        if let Some(tab) = self.tab() {
+            tab.panes.iter().for_each(|(_, pane)| pane.listen());
+        }
+        self.publish_tabs();
+    }
+
     pub(super) fn pane(&self, id: PaneId) -> Option<&Pane> {
         let (index, handle) = self.locate(id)?;
         self.tabs[index].panes.get(handle)

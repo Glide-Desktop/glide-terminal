@@ -1,4 +1,4 @@
-use super::pointer::releases_grab;
+use super::pointer::{releases_grab, scroll_lines};
 use super::*;
 use crate::session::{Bus, Launch};
 use alacritty_terminal::term::Config;
@@ -6,7 +6,11 @@ use alacritty_terminal::vte::ansi::Processor;
 use glide_sdk::theme::{Accent, Appearance, Tokens};
 
 fn rendered(output: &str, bounds: Rectangle) -> Vec<iced_tiny_skia::Layer> {
-    let (sender, _receiver) = iced::futures::channel::mpsc::unbounded();
+    rendered_with(output, bounds, [const { Vec::new() }; 4])
+}
+
+fn rendered_with(output: &str, bounds: Rectangle, joined: [Vec<bool>; 4]) -> Vec<iced_tiny_skia::Layer> {
+    let (sender, _receiver) = std::sync::mpsc::channel();
     let pane = Pane::spawn(
         PaneId(1),
         &Bus(sender),
@@ -21,8 +25,9 @@ fn rendered(output: &str, bounds: Rectangle) -> Vec<iced_tiny_skia::Layer> {
     let look = Look { palette, fonts, bold_bright: true, accent: Color::WHITE, bookmark: Color::WHITE };
     let terminal = Terminal::new(&pane, look, true);
     let mut tree = Tree::new(&terminal as &dyn Widget<Action, Theme, Renderer>);
-    tree.state.downcast_mut::<State>().metrics =
-        Some(Metrics { font: fonts.regular, size: fonts.size, cell: Size::new(8.0, 16.0), baseline: 13.0 });
+    let state = tree.state.downcast_mut::<State>();
+    state.metrics = Some(Metrics { font: fonts.regular, size: fonts.size, cell: Size::new(8.0, 16.0), baseline: 13.0 });
+    state.joined = joined;
     let mut renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(crate::MONO, iced::Pixels(13.0)));
     renderer.reset(bounds);
     let node = layout::Node::new(bounds.size());
@@ -100,4 +105,25 @@ fn only_the_button_that_started_a_grab_can_release_it() {
     state.held = Some(2);
     assert!(!releases_grab(&state, mouse::Button::Left));
     assert!(releases_grab(&state, mouse::Button::Right));
+}
+
+#[test]
+fn a_selection_dragged_past_an_edge_scrolls_faster_the_farther_the_pointer_is() {
+    assert_eq!(scroll_lines(-1.0, 400.0, 16.0), 1);
+    assert_eq!(scroll_lines(-40.0, 400.0, 16.0), 3);
+    assert_eq!(scroll_lines(401.0, 400.0, 16.0), -1);
+    assert_eq!(scroll_lines(9000.0, 400.0, 16.0), -10);
+    assert_eq!((scroll_lines(0.0, 400.0, 16.0), scroll_lines(400.0, 400.0, 16.0)), (0, 0));
+}
+
+#[test]
+fn letters_the_font_covers_share_one_text_and_the_rest_keep_their_own() {
+    let bounds = Rectangle::with_size(Size::new(656.0, 400.0));
+    let texts = |output: &str, joined: [Vec<bool>; 4]| -> usize {
+        rendered_with(output, bounds, joined).iter().map(|layer| layer.text.len()).sum()
+    };
+    let covered = || [const { Vec::new() }; 4].map(|_: Vec<bool>| vec![true; 0x530 - 0xa1]);
+    assert_eq!(texts("\x1b[?25lab їжак", covered()), 1);
+    assert_eq!(texts("\x1b[?25lab їжак", [const { Vec::new() }; 4]), 5);
+    assert_eq!(texts("\x1b[?25lab їжак中", covered()), 2);
 }

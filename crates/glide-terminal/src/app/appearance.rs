@@ -12,6 +12,7 @@ use crate::session::PaneId;
 use crate::terminal::{Flash, Fonts, Look};
 
 pub(super) const BLINK: Duration = Duration::from_millis(530);
+pub(super) const BLINK_REST: Duration = Duration::from_secs(10);
 
 impl App {
     pub(super) fn make_default(&mut self) -> Task<Message> {
@@ -88,6 +89,7 @@ impl App {
     pub(crate) fn blink_visible(&self) -> bool {
         !self.window.focused
             || motion::is_disabled()
+            || self.typed.elapsed() >= BLINK_REST
             || (self.typed.elapsed().as_millis() / BLINK.as_millis()).is_multiple_of(2)
     }
 
@@ -119,6 +121,7 @@ impl App {
         self.lang = look.lang();
         self.sounds = look.sounds;
         self.shell_look = look.clone();
+        self.sync_tabs();
     }
 }
 
