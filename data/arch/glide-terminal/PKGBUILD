@@ -8,6 +8,7 @@ license=(GPL-3.0-or-later)
 depends=(
     glibc gcc-libs libglvnd vulkan-icd-loader wayland libxkbcommon hicolor-icon-theme
     glide-configd dbus xdg-utils pipewire-audio man-db
+    zsh zsh-autosuggestions zsh-syntax-highlighting
 )
 optdepends=('glide-files: file links open in Glide Files')
 makedepends=(git cargo pkgconf)
@@ -50,5 +51,6 @@ package() {
     chmod 644 "$pkgdir/usr/share/dbus-1/services/org.glide.Terminal.service"
     install -Dm644 data/defaults/terminal.json "$pkgdir/usr/share/glide/defaults/terminal.json"
     install -Dm644 data/sounds/terminal-bell.mp3 "$pkgdir/usr/share/glide/sounds/terminal-bell.mp3"
+    install -Dm644 -t "$pkgdir/usr/share/glide/zsh" data/zsh/.zshenv data/zsh/.zshrc data/zsh/glide.zsh
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

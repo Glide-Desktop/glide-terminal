@@ -104,10 +104,8 @@ impl App {
         let prefs = config::load();
         crate::login_env::set_enabled(prefs.login_environment);
         crate::login_env::warm();
-        if launch.command.is_none()
-            && let Some(shell) = prefs.shell.clone()
-        {
-            launch.command = Some(config::shell_command(&shell).unwrap_or((shell, Vec::new())));
+        if launch.command.is_none() {
+            launch.command = config::tab_command(&prefs);
         }
         let app = Self {
             paint: look.paint(),

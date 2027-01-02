@@ -430,12 +430,16 @@ fn passwd_shell() -> Option<String> {
     })
 }
 
-fn shell_name(launch: &Launch) -> Option<String> {
-    let login_shell = std::env::var("SHELL")
+pub(crate) fn login_shell() -> Option<String> {
+    std::env::var("SHELL")
         .ok()
         .filter(|shell| !shell.is_empty())
         .or_else(passwd_shell)
-        .and_then(|shell| program_name(&shell));
+        .and_then(|shell| program_name(&shell))
+}
+
+fn shell_name(launch: &Launch) -> Option<String> {
+    let login_shell = login_shell();
     let Some((program, args)) = launch.command.as_ref() else {
         return login_shell;
     };

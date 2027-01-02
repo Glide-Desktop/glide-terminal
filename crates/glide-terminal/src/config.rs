@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use alacritty_terminal::term::Config;
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
@@ -143,6 +143,25 @@ pub fn shell_command(command: &str) -> Option<(String, Vec<String>)> {
     Some((words.next()?, words.collect()))
 }
 
+const ZSH: &str = "/usr/bin/zsh";
+const ZSH_FILES: &str = "/usr/share/glide/zsh";
+
+/// The program a new tab runs, or `None` for the login shell.
+#[must_use]
+pub fn tab_command(prefs: &Preferences) -> Option<(String, Vec<String>)> {
+    if let Some(shell) = &prefs.shell {
+        return Some(shell_command(shell).unwrap_or_else(|| (shell.clone(), Vec::new())));
+    }
+    let installed = Path::new(ZSH).exists() && Path::new(ZSH_FILES).join(".zshrc").exists();
+    glide_zsh(crate::session::login_shell().as_deref(), installed)
+}
+
+// bash is what a new account gets; any other login shell was somebody's choice.
+fn glide_zsh(login_shell: Option<&str>, installed: bool) -> Option<(String, Vec<String>)> {
+    (installed && login_shell == Some("bash"))
+        .then(|| ("env".to_owned(), vec![format!("ZDOTDIR={ZSH_FILES}"), ZSH.to_owned()]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +191,23 @@ mod tests {
         );
         assert_eq!(shell_command("zsh '"), None);
         assert_eq!(shell_command("   "), None);
+    }
+
+    #[test]
+    fn only_a_bash_login_gets_glides_zsh() {
+        let (program, args) = glide_zsh(Some("bash"), true).expect("zsh");
+        assert_eq!((program.as_str(), args[1].as_str()), ("env", "/usr/bin/zsh"));
+        assert_eq!(args[0], "ZDOTDIR=/usr/share/glide/zsh");
+        for own in [Some("fish"), Some("zsh"), None] {
+            assert_eq!(glide_zsh(own, true), None);
+        }
+        assert_eq!(glide_zsh(Some("bash"), false), None);
+    }
+
+    #[test]
+    fn a_shell_from_the_settings_wins() {
+        let prefs = Preferences { shell: Some("bash -l".into()), ..Preferences::default() };
+        assert_eq!(tab_command(&prefs), Some(("bash".into(), vec!["-l".into()])));
     }
 
     #[test]

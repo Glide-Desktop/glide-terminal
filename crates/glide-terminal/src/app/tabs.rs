@@ -151,7 +151,7 @@ impl App {
 
     pub(super) fn here(&self) -> Launch {
         Launch {
-            command: self.prefs.shell.clone().map(|shell| config::shell_command(&shell).unwrap_or((shell, Vec::new()))),
+            command: config::tab_command(&self.prefs),
             directory: self.focused().and_then(|pane| pane.directory.clone()).or_else(home),
         }
     }

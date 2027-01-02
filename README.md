@@ -4,6 +4,14 @@ The terminal of the [Glide desktop](https://github.com/Glide-Desktop), built on
 `alacritty_terminal`: tabs and splits, profiles, find, marks, URL hints, root
 and SSH badges.
 
+## Shell
+
+An account whose login shell is bash gets zsh with Glide's prompt, suggestions
+and highlighting, from `data/zsh`. The login shell itself stays bash, a
+`~/.zshrc` is read after Glide's settings and overrides them, and any other
+login shell opens as it is. To open bash instead, set the terminal's `shell`
+setting to `bash`.
+
 ## Build
 
 ```sh
